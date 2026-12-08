@@ -1,5 +1,21 @@
 'use client';
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
+
+const SHEETDB_URL = 'https://sheetdb.io/api/v1/rzyq1bdriv1u0';
+const SHEET_NAME = 'Registration';
+
+// 各行程滿團人數上限設定（與 QuotaStep.js 同步）
+const TRIP_CAPACITY = {
+  '富士山三日行程': 25,
+  '富士山五日行程': 25,
+  '槍岳表銀座縱走': 15,
+  '白馬三山縱走': 15,
+  '秋季立山三山': 20,
+  '上高地涸澤賞楓': 14,
+  '日本百名山系列_秋季安達太良&磐梯山': 14,
+  '西藏聖母峰旅行': 16,
+  '南疆探索塔莎古道': 16
+};
 
 // 行程清單
 const TRIP_OPTIONS = {
@@ -93,7 +109,6 @@ export default function RegistrationForm({ onComplete, onBack }) {
     近一年高海拔健行經歷: '否',
     近三年登山經歷簡述: '',
     特殊病史或身體狀況: '無',
-    // --- 新增客製化需求狀態 ---
     市區住宿需求: '單人報名，可以安排同性別住宿雙床房',
     溫泉住宿需求: '單人報名，請協助分配入住即可',
     山屋飲食需求: '葷食',
@@ -102,8 +117,86 @@ export default function RegistrationForm({ onComplete, onBack }) {
   });
 
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [bookedCounts, setBookedCounts] = useState({});
+  const [isLoadingQuota, setIsLoadingQuota] = useState(true);
 
-  // 判斷是否顯示溫泉旅館選項
+  // 進入表單時同步計算各梯次已佔位人數（與 QuotaStep.js 相同邏輯）
+  useEffect(() => {
+    const fetchQuota = async () => {
+      setIsLoadingQuota(true);
+      try {
+        let response = await fetch(`${SHEETDB_URL}?sheet=${SHEET_NAME}`);
+        if (response.status === 404) response = await fetch(SHEETDB_URL);
+        if (!response.ok) throw new Error(`連線錯誤 (${response.status})`);
+
+        const rawData = await response.json();
+        const counts = {};
+
+        if (Array.isArray(rawData)) {
+          rawData.forEach(order => {
+            if (order.報名狀態 === '已取消') return;
+            const trip = order.行程名稱;
+            const batch = order.出發梯次與團號;
+            if (!trip || !batch) return;
+
+            if (!counts[trip]) counts[trip] = {};
+            counts[trip][batch] = (counts[trip][batch] || 0) + 1;
+          });
+        }
+
+        setBookedCounts(counts);
+
+        // 若預設的梯次剛好額滿，自動跳選該行程第一個尚有名額的梯次
+        setFormData(prev => {
+          const cap = TRIP_CAPACITY[prev.行程名稱];
+          if (!cap) return prev;
+          const booked = counts[prev.行程名稱]?.[prev.出發梯次與團號] || 0;
+          if (booked >= cap) {
+            const batches = BATCH_OPTIONS[prev.行程名稱] || [];
+            const firstAvailable = batches.find(b => (counts[prev.行程名稱]?.[b] || 0) < cap);
+            if (firstAvailable) {
+              return { ...prev, 出發梯次與團號: firstAvailable };
+            }
+          }
+          return prev;
+        });
+      } catch (err) {
+        console.error('名額同步失敗:', err);
+      } finally {
+        setIsLoadingQuota(false);
+      }
+    };
+
+    fetchQuota();
+  }, []);
+
+  // 取得指定梯次的剩餘名額與狀態
+  const getBatchStatus = (tripName, batchName) => {
+    const capacity = TRIP_CAPACITY[tripName];
+    if (!capacity || batchName === '暫時未開放報名') {
+      return { isUnopened: true, isFull: false, remaining: 0 };
+    }
+    const booked = bookedCounts[tripName]?.[batchName] || 0;
+    const remaining = Math.max(0, capacity - booked);
+    return {
+      isUnopened: false,
+      isFull: !isLoadingQuota && remaining <= 0,
+      remaining
+    };
+  };
+
+  // 切換行程時，優先選第一個還沒額滿的梯次
+  const pickDefaultBatch = (tripName) => {
+    const batches = BATCH_OPTIONS[tripName] || [];
+    if (batches.length === 0) return '';
+    const cap = TRIP_CAPACITY[tripName];
+    if (!cap) return batches[0];
+    const firstOpen = batches.find(b => (bookedCounts[tripName]?.[b] || 0) < cap);
+    return firstOpen || batches[0];
+  };
+
+  const currentBatchStatus = getBatchStatus(formData.行程名稱, formData.出發梯次與團號);
+  const isCurrentBatchBlocked = currentBatchStatus.isUnopened || currentBatchStatus.isFull;
   const isHotSpringTrip = formData.行程名稱 === '富士山五日行程' || formData.行程名稱 === '秋季立山三山';
 
   // 選單連動切換
@@ -112,19 +205,17 @@ export default function RegistrationForm({ onComplete, onBack }) {
 
     if (name === '行程區域') {
       const defaultTrip = TRIP_OPTIONS[value][0];
-      const defaultBatch = BATCH_OPTIONS[defaultTrip] ? BATCH_OPTIONS[defaultTrip][0] : '';
       setFormData(prev => ({
         ...prev,
         行程區域: value,
         行程名稱: defaultTrip,
-        出發梯次與團號: defaultBatch
+        出發梯次與團號: pickDefaultBatch(defaultTrip)
       }));
     } else if (name === '行程名稱') {
-      const defaultBatch = BATCH_OPTIONS[value] ? BATCH_OPTIONS[value][0] : '';
       setFormData(prev => ({
         ...prev,
         行程名稱: value,
-        出發梯次與團號: defaultBatch
+        出發梯次與團號: pickDefaultBatch(value)
       }));
     } else {
       setFormData(prev => ({ ...prev, [name]: value }));
@@ -134,6 +225,11 @@ export default function RegistrationForm({ onComplete, onBack }) {
   // 送出報名資料至 SheetDB
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isCurrentBatchBlocked) {
+      alert('此梯次已額滿或尚未開放報名，請選擇其他梯次。');
+      return;
+    }
+
     setIsSubmitting(true);
 
     const now = new Date();
@@ -166,7 +262,6 @@ export default function RegistrationForm({ onComplete, onBack }) {
           特殊病史或身體狀況: formData.特殊病史或身體狀況 || '無',
           同意條款紀錄: '已同意《取消政策暨健康聲明》及《登山安全聲明書》',
           匯款帳號後五碼: '',
-          // --- 新增客製化需求欄位寫入 ---
           市區住宿需求: formData.市區住宿需求,
           溫泉住宿需求: isHotSpringTrip ? formData.溫泉住宿需求 : '無此行程',
           山屋飲食需求: formData.山屋飲食需求,
@@ -177,7 +272,7 @@ export default function RegistrationForm({ onComplete, onBack }) {
     };
 
     try {
-      const response = await fetch('https://sheetdb.io/api/v1/rzyq1bdriv1u0?sheet=Registration', {
+      const response = await fetch(`${SHEETDB_URL}?sheet=${SHEET_NAME}`, {
         method: 'POST',
         headers: {
           'Accept': 'application/json',
@@ -245,7 +340,12 @@ export default function RegistrationForm({ onComplete, onBack }) {
         </div>
 
         <div>
-          <label className="block text-sm font-bold text-gray-700 mb-1">出發梯次與團號 *</label>
+          <label className="block text-sm font-bold text-gray-700 mb-1">
+            出發梯次與團號 *{' '}
+            {isLoadingQuota && (
+              <span className="text-xs text-gray-400 font-normal">（名額同步中...）</span>
+            )}
+          </label>
           <select
             name="出發梯次與團號"
             value={formData.出發梯次與團號}
@@ -253,10 +353,31 @@ export default function RegistrationForm({ onComplete, onBack }) {
             required
             className="w-full p-3 border border-gray-300 rounded-lg bg-white"
           >
-            {(BATCH_OPTIONS[formData.行程名稱] || []).map(batch => (
-              <option key={batch} value={batch}>{batch}</option>
-            ))}
+            {(BATCH_OPTIONS[formData.行程名稱] || []).map(batch => {
+              const status = getBatchStatus(formData.行程名稱, batch);
+              let label = batch;
+
+              if (!isLoadingQuota && !status.isUnopened) {
+                label = status.isFull
+                  ? `${batch} 【已額滿】`
+                  : `${batch}（剩餘 ${status.remaining} 名）`;
+              }
+
+              return (
+                <option key={batch} value={batch} disabled={status.isFull}>
+                  {label}
+                </option>
+              );
+            })}
           </select>
+
+          {!isLoadingQuota && isCurrentBatchBlocked && (
+            <p className="text-sm text-red-600 font-bold mt-2">
+              {currentBatchStatus.isUnopened
+                ? '※ 此行程尚未開放報名，請選擇其他行程。'
+                : '※ 此梯次已額滿，請改選其他尚有名額的梯次。'}
+            </p>
+          )}
         </div>
       </div>
 
@@ -399,7 +520,6 @@ export default function RegistrationForm({ onComplete, onBack }) {
           </select>
         </div>
 
-        {/* 只有特定行程才顯示溫泉區塊 */}
         {isHotSpringTrip && (
           <div className="p-4 bg-orange-50 border border-orange-100 rounded-xl space-y-4">
             <div>
@@ -530,12 +650,22 @@ export default function RegistrationForm({ onComplete, onBack }) {
       {/* --- 送出按鈕 --- */}
       <button
         type="submit"
-        disabled={isSubmitting}
+        disabled={isSubmitting || isLoadingQuota || isCurrentBatchBlocked}
         className={`w-full py-4 text-lg font-bold rounded-lg text-white transition-colors duration-200 ${
-          isSubmitting ? 'bg-gray-400 cursor-wait' : 'bg-green-600 hover:bg-green-700 shadow-md'
+          isSubmitting || isLoadingQuota || isCurrentBatchBlocked
+            ? 'bg-gray-400 cursor-not-allowed'
+            : 'bg-green-600 hover:bg-green-700 shadow-md'
         }`}
       >
-        {isSubmitting ? '資料傳送中，請稍候...' : '確認無誤，送出報名資料'}
+        {isLoadingQuota
+          ? '正在同步最新名額...'
+          : currentBatchStatus.isUnopened
+            ? '此行程尚未開放報名'
+            : currentBatchStatus.isFull
+              ? '此梯次已額滿，請選擇其他梯次'
+              : isSubmitting
+                ? '資料傳送中，請稍候...'
+                : '確認無誤，送出報名資料'}
       </button>
     </form>
   );
